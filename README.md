@@ -1,126 +1,127 @@
-# Soja internacional × inflação de alimentos no Brasil
+# Soybean Prices vs. Food Inflation in Brazil
 
-Este estudo mede quanto e com que defasagem a variação do preço da soja em reais chega aos preços de alimentos do IPCA, de janeiro de 2020 em diante. O pipeline roda no Databricks (PySpark, Delta Lake e Unity Catalog), e a análise usa statsmodels e MLflow.
+**English** | [Português](README.pt-BR.md)
 
-A documentação completa, com todo o código e as decisões de metodologia, está em [projeto_soja_x_alimentos_databricks_e_pyspark.md](projeto_soja_x_alimentos_databricks_e_pyspark.md).
+A PySpark + Databricks pipeline and econometric study that measures how much of a change in the soybean price, in Brazilian reais, reaches food prices in Brazil's consumer price index (IPCA), and how many months it takes, from January 2020 onward.
 
-**Status:** os testes unitários passam localmente, e os três notebooks rodaram de ponta a ponta na Databricks Free Edition (serverless) em novembro de 2026, com dados de jan/2020 a out/2026.
+**Status:** the unit tests pass locally, and the three notebooks ran end to end on Databricks Free Edition (serverless) in November 2026, on data from January 2020 to October 2026.
 
-## Pergunta e método
+## Overview
 
-- **Soja em R$/saca de 60 kg:** o contrato contínuo da soja na CBOT (`ZS=F`, em centavos de dólar por bushel) vezes o dólar (`USDBRL=X`). A série usa a média mensal dos dias em que os dois mercados abriram.
-- **Inflação de alimentos:** a variação mensal do IPCA (IBGE/SIDRA, tabela 7060) para óleo de soja, carnes, frango inteiro, frango em pedaços e ovo de galinha.
-- **Medidas, para cada subitem:**
-  - a elasticidade de repasse acumulada em até 4 meses, por uma regressão com defasagens de 0 a 4 meses e erros-padrão de Newey-West, com erro-padrão, p-valor e intervalo de 95% para a soma;
-  - o teste de causalidade de Granger para cada defasagem de 1 a 4 meses, com o menor p-valor corrigido por Bonferroni.
-- As duas séries entram como log-retorno mensal em %. Nenhuma variação ou defasagem é calculada atravessando um mês ausente.
+- **Question:** when soybeans get more expensive in BRL, how much do soybean oil, beef and other meats, chicken and eggs follow, and with what lag?
+- **What it does:** downloads market and inflation data, validates it before overwriting anything, builds Bronze/Silver/Gold Delta tables in Unity Catalog, runs the econometric tests, and logs metrics and charts to MLflow. An AI/BI dashboard reads the results straight from MLflow.
+- **Audience:** analysts and economists following food inflation, and anyone looking for a worked example of a tested, reproducible Databricks pipeline.
+
+A longer write-up (in Portuguese), with all the code and the reasoning behind each methodology decision, is in [projeto_soja_x_alimentos_databricks_e_pyspark.md](projeto_soja_x_alimentos_databricks_e_pyspark.md).
+
+## Key features
+
+- **Validated ingestion:** Yahoo Finance sometimes returns no error but an empty or partial table. Notebook 01 retries each source up to 3 times and checks coverage before overwriting the Bronze layer. If a source is still incomplete, the notebook fails and the tables stay as they were.
+- **Gap-safe time series:** no return or lag is ever computed across a missing month, both in Spark (`months_between == 1`) and in the Granger test (the series is reindexed to a full monthly calendar first).
+- **Distributed-lag OLS with Newey-West (HAC) standard errors:** the cumulative elasticity is the sum of the lag coefficients, and its standard error comes from the full HAC covariance matrix.
+- **Granger causality per lag** (1 to 4 months), with a Bonferroni correction on the smallest p-value.
+- **MLflow tracking:** each subitem's pass-through curve is logged with the lag as the MLflow `step`, so it renders as a chart in the run.
+- **Dashboard as code:** the AI/BI dashboard JSON is generated from SQL files by a script, and a test fails if the committed JSON differs from the generated one.
+- **37 pytest tests** that run locally without Databricks.
+
+## Tech stack
+
+PySpark · Delta Lake · Unity Catalog (Liquid Clustering) · Databricks AI/BI (Lakeview) · MLflow · pandas · statsmodels · Matplotlib · yfinance · pytest
+
+## Method
+
+- **Soybeans in BRL per 60 kg bag:** the continuous CBOT soybean contract (`ZS=F`, in US cents per bushel) multiplied by the USD/BRL rate (`USDBRL=X`). The series is the monthly average over the days when both markets were open; months with fewer than 10 valid days are dropped.
+- **Food inflation:** monthly IPCA change (IBGE/SIDRA, table 7060) for five subitems: soybean oil, meats, whole chicken, chicken parts and eggs.
+- **Both series** enter as monthly log returns in %.
+- **For each subitem:**
+  - cumulative pass-through elasticity over up to 4 months: OLS of the subitem's return on the soybean return at lags 0 to 4, with Newey-West standard errors (`maxlags=3`), and a standard error, p-value and 95% confidence interval for the sum;
+  - the same regression summed up to each lag (the pass-through curve);
+  - a Granger F-test for each lag order from 1 to 4, with the smallest p-value Bonferroni-corrected.
 
 ## Pipeline
 
 ```text
 yfinance (ZS=F, USDBRL=X) + IBGE SIDRA 7060
-        │  01_bronze_ingestao (confere as respostas antes de gravar)
+        │  01_bronze_ingestao (validates responses before writing)
         ▼
-Bronze   cotações diárias e variações mensais brutas
+Bronze   raw daily quotes and raw monthly changes
         │  02_silver_gold_transformacoes
         ▼
-Silver   soja em R$/saca (média mensal) · IPCA por mês × subitem
+Silver   soybeans in BRL/bag (monthly average) · IPCA by month × subitem
         ▼
-Gold     log-retornos + defasagens de 1 a 6 meses
+Gold     log returns + lags of 1 to 6 months
         │  03_analise_mlflow
         ▼
-MLflow   elasticidade, curva de repasse, R² ajustado, p-valores de Granger e gráficos por subitem
+MLflow   elasticity, pass-through curve, adjusted R², Granger p-values and charts per subitem
 ```
 
-O Yahoo Finance às vezes responde sem erro, mas com uma tabela vazia ou com só parte do histórico. Por isso o notebook 01 tenta cada fonte até 3 vezes e confere a resposta antes de sobrescrever a Bronze: as cotações precisam cobrir de jan/2020 até a última semana, sem meses ralos, e o IPCA precisa trazer os 5 subitens, sem meses faltando, até no máximo 2 meses atrás. Se uma fonte continuar incompleta, o notebook falha e as tabelas ficam como estavam.
+Tables live in `workspace.agro` in Unity Catalog. To use another catalog or schema, change `CATALOG` and `SCHEMA` at the top of each notebook.
 
-As tabelas ficam em `workspace.agro`, no Unity Catalog. Para usar outro catálogo ou schema, altere `CATALOG` e `SCHEMA` no início de cada notebook.
+## Results (January 2020 to October 2026)
 
-## Resultados (jan/2020 a out/2026)
+The charts come from notebook 03 and are also stored in the MLflow run under **Artifacts → figuras**, together with the summary table. The images in [`reports/figuras/`](reports/figuras/) are from the November 2026 run.
 
-Os gráficos saem do notebook 03 e também ficam guardados no run do MLflow, em **Artifacts → figuras**, junto com a tabela-resumo. O [dashboard AI/BI](#dashboard-aibi) mostra os mesmos resultados, lidos direto do MLflow. Cada execução mensal do job grava uma versão nova no MLflow. As imagens deste README são as da execução de novembro de 2026.
+![Soybeans and food prices](reports/figuras/soja_e_alimentos.png)
 
-![Soja e alimentos](reports/figuras/soja_e_alimentos.png)
+From January 2020 to October 2026, soybeans in BRL rose 70%, peaking in mid-2022. Soybean oil tracked soybeans closely and rose 93%. Meats rose 65%, and chicken and eggs about 48%.
 
-De janeiro de 2020 a outubro de 2026, a soja em reais subiu 70%, com pico em meados de 2022. O óleo de soja acompanhou a soja de perto e subiu 93%. As carnes subiram 65%, e os frangos e o ovo, cerca de 48%.
-
-| Subitem | Elasticidade em até 4 meses | IC de 95% | p-valor | Granger: menor p com Bonferroni |
+| Subitem | Elasticity (up to 4 months) | 95% CI | p-value | Granger: smallest p, Bonferroni |
 |---|---:|---|---:|---:|
-| Óleo de soja | 0,54 | −0,13 a 1,20 | 0,113 | 0,244 |
-| Carnes | 0,26 | 0,04 a 0,48 | 0,021 | 0,285 |
-| Ovo de galinha | 0,26 | 0,03 a 0,49 | 0,025 | 1,000 |
-| Frango inteiro | 0,05 | −0,15 a 0,26 | 0,618 | 1,000 |
-| Frango em pedaços | 0,01 | −0,20 a 0,22 | 0,929 | 0,271 |
+| Soybean oil | 0.54 | −0.13 to 1.20 | 0.113 | 0.244 |
+| Meats | 0.26 | 0.04 to 0.48 | 0.021 | 0.285 |
+| Eggs | 0.26 | 0.03 to 0.49 | 0.025 | 1.000 |
+| Whole chicken | 0.05 | −0.15 to 0.26 | 0.618 | 1.000 |
+| Chicken parts | 0.01 | −0.20 to 0.22 | 0.929 | 0.271 |
 
-São 77 meses por subitem, porque as 4 defasagens consomem os primeiros meses da série.
+Each subitem has 77 monthly observations, because the 4 lags use up the first months of the series.
 
-![Elasticidade acumulada](reports/figuras/elasticidade_acumulada.png)
+![Cumulative elasticity](reports/figuras/elasticidade_acumulada.png)
 
-- **Carnes e ovo:** cada 1% de alta da soja em reais vem acompanhado, em até 4 meses, de uma alta de cerca de 0,26% no subitem, e o intervalo de 95% não inclui zero.
-- **Óleo de soja:** tem a maior estimativa (0,54), mas o intervalo é largo e inclui zero.
-- **Frangos:** a elasticidade não se distingue de zero.
-- **Ressalva:** foram testados 5 subitens. Com a correção de Bonferroni para 5 testes (limite de 1%), nenhum p-valor seria significativo. Carnes e ovo são um indício, não uma prova.
+- **Meats and eggs:** each 1% rise in soybeans (BRL) is followed, within 4 months, by a rise of about 0.26% in the subitem, and the 95% interval excludes zero.
+- **Soybean oil:** the largest estimate (0.54), but the interval is wide and includes zero.
+- **Chicken:** the elasticity is indistinguishable from zero.
+- **Caveat:** five subitems were tested. With a Bonferroni correction for 5 tests (1% threshold), no p-value would be significant. Meats and eggs are evidence, not proof.
 
-![Curvas de repasse](reports/figuras/curvas_de_repasse.png)
+![Pass-through curves](reports/figuras/curvas_de_repasse.png)
 
-- **Carnes:** o repasse começa no mesmo mês (0,09) e chega a 0,23 em 2 meses. Depois disso, quase não muda.
-- **Óleo de soja:** é o repasse mais rápido e o maior. Chega a 0,53 em 1 mês e a 0,67 em 2 meses, com intervalos que não incluem zero entre 1 e 3 meses. No 4º mês a estimativa cai para 0,54, e o intervalo volta a incluir zero. Olhar vários horizontes também aumenta a chance de um deles excluir zero por acaso.
-- **Ovo:** sobe aos poucos e só se distingue de zero no 4º mês.
+- **Meats:** pass-through starts in the same month (0.09) and reaches 0.23 within 2 months, then barely changes.
+- **Soybean oil:** the fastest and largest pass-through: 0.53 after 1 month and 0.67 after 2, with intervals that exclude zero from month 1 to month 3. At month 4 the estimate falls to 0.54 and the interval includes zero again. Looking at several horizons also raises the chance that one of them excludes zero by chance.
+- **Eggs:** rises gradually and only becomes distinguishable from zero at month 4.
 
-![Teste de Granger](reports/figuras/granger_p_valores.png)
+![Granger test](reports/figuras/granger_p_valores.png)
 
-Nenhum subitem passa no teste de Granger, nem sem correção: o menor p-valor é 0,061 (óleo de soja, com até 4 meses). Ou seja, os meses anteriores da soja não ajudam a prever o subitem além do que o próprio histórico do subitem já prevê.
+No subitem passes the Granger test, even before correction: the smallest p-value is 0.061 (soybean oil, up to 4 lags). Past soybean prices do not help predict the subitem beyond what the subitem's own history already predicts.
 
-A diferença entre os dois testes tem uma explicação provável. O Granger controla pelos meses anteriores do próprio subitem, e a regressão de repasse não. Então parte da associação medida no repasse pode ser a inércia do preço do alimento, ou choques que movem os dois juntos, como o dólar.
+The likely reason the two tests disagree: Granger controls for the subitem's own past, and the pass-through regression does not. Part of the association in the pass-through regression may therefore be food-price inertia, or shocks that move both series together, such as the exchange rate.
 
-## Estrutura
+## Project structure
 
 ```text
-notebooks/              notebooks do Databricks, executados em ordem (01 → 02 → 03)
-src/soja_alimentos/     conferência da ingestão (ingestao.py), transformações PySpark (transforms.py),
-                        testes estatísticos (analise.py) e gráficos em Matplotlib (graficos.py)
-reports/figuras/        gráficos da última execução, os mesmos do MLflow
-dashboards/             dashboard AI/BI: gerador, consultas SQL e o .lvdash.json gerado
-tests/                  testes com pytest, que rodam localmente sem Databricks
-requirements.txt        bibliotecas a instalar no cluster
-requirements-dev.txt    ambiente local de testes
+notebooks/              Databricks notebooks, run in order (01 → 02 → 03)
+src/soja_alimentos/     ingestion checks (ingestao.py), PySpark transforms (transforms.py),
+                        statistical tests (analise.py) and Matplotlib charts (graficos.py)
+reports/figuras/        charts from the latest run (same as in MLflow)
+dashboards/             AI/BI dashboard: generator, SQL queries and the generated .lvdash.json
+tests/                  pytest suite, runs locally without Databricks
+requirements.txt        libraries to install on the cluster
+requirements-dev.txt    local test environment
 ```
 
-## Como rodar no Databricks
+## Getting started
 
-Requer Databricks Runtime 14 ou mais recente, porque os notebooks importam `src/` a partir da própria pasta.
+### Run on Databricks
 
-1. Clone este repositório como Git folder no workspace (**Workspace → Create → Git folder**).
-2. Os notebooks 01 e 03 instalam sozinhos, com `%pip`, as bibliotecas do `requirements.txt`: yfinance, requests, statsmodels e matplotlib. pyspark, pandas, numpy e mlflow já vêm no runtime.
-3. Execute os notebooks em ordem: `01_bronze_ingestao`, `02_silver_gold_transformacoes` e `03_analise_mlflow`.
+Requires Databricks Runtime 14 or later (the notebooks import `src/` relative to their own folder).
 
-Os resultados ficam no experimento MLflow `/Shared/soja_alimentos_analise`: as métricas na aba **Metrics** e os gráficos e a tabela-resumo em **Artifacts → figuras**. A curva de repasse de cada subitem (`<subitem>_repasse_acumulado` e o intervalo de 95%) é registrada com a defasagem como `step`, de 0 a 4, e por isso aparece como gráfico no próprio run. O fim do notebook 03 também mostra a tabela e os gráficos.
+1. Clone this repository as a Git folder in your workspace (**Workspace → Create → Git folder**).
+2. Notebooks 01 and 03 install the libraries in `requirements.txt` (yfinance, requests, statsmodels, matplotlib) with `%pip`. pyspark, pandas, numpy and mlflow come with the runtime.
+3. Run `01_bronze_ingestao`, `02_silver_gold_transformacoes` and `03_analise_mlflow`, in that order.
 
-## Dashboard AI/BI
+Results go to the MLflow experiment `/Shared/soja_alimentos_analise`: metrics under **Metrics**, charts and the summary table under **Artifacts → figuras**. The pass-through curve of each subitem (`<subitem>_repasse_acumulado` and its 95% interval) is logged with the lag (0 to 4) as `step`. No credentials or environment variables are needed: the notebooks call public APIs and use the workspace's own Spark session.
 
-O dashboard **Soja × inflação de alimentos** lê os resultados no MLflow, pelas tabelas de sistema `system.mlflow`, e as séries de preço na Gold. Como as consultas rodam a cada visualização, ele se atualiza sozinho depois de cada execução do job. As tabelas de sistema recebem o run com atraso, de cerca de 20 minutos na execução de novembro de 2026. Até lá, o dashboard mostra o run anterior.
+### Run the tests locally
 
-- **Resultados:** a alta da soja desde jan/2020 e a contagem de subitens significativos; o índice de preços com jan/2020 = 100; a elasticidade com o intervalo de 95%; os p-valores do Granger em escala log; a curva de repasse de 0 a 4 meses, um painel por subitem; e a tabela por subitem.
-- **Execuções:** a elasticidade de cada run do MLflow que terminou com sucesso, em horário de Brasília.
-
-A definição fica em `dashboards/`. O arquivo `soja_x_inflacao_alimentos.lvdash.json` é gerado por `gerar_dashboard.py`, a partir das consultas em `dashboards/sql/`. Para mudar o dashboard, altere o gerador ou o SQL e gere o JSON de novo. Um teste falha se o JSON versionado estiver diferente do gerado.
-
-Para criar o dashboard no workspace, com o Databricks CLI:
-
-```bash
-python dashboards/gerar_dashboard.py --corpo corpo.json \
-  --warehouse-id <id do SQL warehouse> --parent-path /Workspace/Users/<seu usuário>/dashboards
-databricks lakeview create --json @corpo.json          # devolve o dashboard_id
-databricks lakeview publish <dashboard_id> --warehouse-id <id do SQL warehouse> --embed-credentials
-```
-
-Para atualizar um dashboard que já existe, gere o corpo sem `--parent-path`, rode `databricks lakeview update <dashboard_id> --json @corpo.json` e publique de novo. O `.lvdash.json` também pode ser importado pela interface do workspace.
-
-As consultas usam `workspace.agro` e o experimento `/Shared/soja_alimentos_analise`. Com outro catálogo, schema ou experimento, altere `dashboards/sql/` antes de gerar. Quem vê o dashboard publicado com `--embed-credentials` consulta os dados com as credenciais de quem o publicou.
-
-## Como rodar os testes localmente
-
-Requer Python 3.10 ou mais recente e Java 17.
+Requires Python 3.10+ and Java 17.
 
 ```bash
 python -m venv .venv
@@ -129,16 +130,42 @@ python -m venv .venv
 .venv/Scripts/python -m pytest -v
 ```
 
-O pytest roda 37 testes. Eles cobrem o dashboard (o JSON versionado igual ao gerado, a grade, os campos e os nomes das métricas lidos pelo SQL), a conferência das respostas do Yahoo Finance e do SIDRA e as novas tentativas, a curva de repasse e o registro dela no MLflow, a geração dos gráficos, o log-retorno e as defasagens sem vazamento de dados, os meses ausentes, a limpeza de `NaN` e dos valores especiais do SIDRA, o erro-padrão da elasticidade acumulada e o teste de Granger, conferido contra o do statsmodels.
+The tests cover the dashboard (committed JSON equals generated JSON, layout grid, fields and metric names read by the SQL), the Yahoo Finance and SIDRA validation and retries, the pass-through curve and its MLflow logging, chart generation, log returns and leakage-free lags, missing months, cleanup of `NaN` and SIDRA special values, the HAC standard error of the cumulative elasticity, and the Granger test, checked against statsmodels.
 
-## Limitações
+## AI/BI dashboard
 
-- `ZS=F` emenda contratos futuros sucessivos, e cada troca de contrato pode criar um salto artificial no preço.
-- A soja em reais mistura o preço em Chicago com o câmbio, e o dólar também afeta os alimentos por outros caminhos. A elasticidade medida não separa os dois efeitos.
-- O preço é o internacional convertido para reais, não o preço pago no Brasil (não inclui prêmio de porto nem frete).
-- O teste de Granger indica precedência no tempo, não causalidade no sentido econômico.
+The **Soja × inflação de alimentos** dashboard reads results from MLflow through the `system.mlflow` system tables, and price series from the Gold table. Queries run on every view, so the dashboard picks up each new run automatically once it reaches the system tables (about 20 minutes after the November 2026 run).
 
-## Fontes de dados
+- **Results page:** soybean rise since January 2020, count of significant subitems, price index (Jan 2020 = 100), elasticities with 95% intervals, Granger p-values on a log scale, the 0-to-4-month pass-through curve per subitem, and a summary table.
+- **Runs page:** the elasticity from every successful MLflow run, in Brasília time.
 
-- [IBGE SIDRA, tabela 7060](https://sidra.ibge.gov.br/tabela/7060): IPCA, variação mensal por subitem, desde janeiro de 2020.
-- Yahoo Finance, via [yfinance](https://github.com/ranaroussi/yfinance): `ZS=F` (soja na CBOT) e `USDBRL=X` (dólar). O uso dos dados segue os termos do Yahoo Finance.
+`dashboards/gerar_dashboard.py` builds `soja_x_inflacao_alimentos.lvdash.json` from the queries in `dashboards/sql/`. To deploy it with the Databricks CLI:
+
+```bash
+python dashboards/gerar_dashboard.py --corpo corpo.json \
+  --warehouse-id <sql-warehouse-id> --parent-path /Workspace/Users/<your-user>/dashboards
+databricks lakeview create --json @corpo.json          # returns the dashboard_id
+databricks lakeview publish <dashboard_id> --warehouse-id <sql-warehouse-id> --embed-credentials
+```
+
+To update an existing dashboard, generate the body without `--parent-path`, run `databricks lakeview update <dashboard_id> --json @corpo.json` and publish again. The queries use `workspace.agro` and `/Shared/soja_alimentos_analise`; edit `dashboards/sql/` first if yours differ. With `--embed-credentials`, viewers query the data with the publisher's credentials.
+
+## Data sources
+
+- [IBGE SIDRA, table 7060](https://sidra.ibge.gov.br/tabela/7060): IPCA monthly change by subitem, from January 2020.
+- Yahoo Finance via [yfinance](https://github.com/ranaroussi/yfinance): `ZS=F` (CBOT soybeans) and `USDBRL=X` (exchange rate). Use of the data is subject to Yahoo Finance's terms.
+
+All data are real public data downloaded at run time; no data files are committed to the repository.
+
+## Limitations
+
+- `ZS=F` stitches successive futures contracts together, and each roll can create an artificial price jump.
+- Soybeans in BRL combine the Chicago price and the exchange rate, and the exchange rate also affects food prices through other channels. The measured elasticity does not separate the two.
+- The price is the international price converted to BRL, not the price paid in Brazil (no port premium or freight).
+- Granger causality indicates precedence in time, not economic causation.
+
+## Next steps
+
+- Add the exchange rate as a separate regressor to split the CBOT effect from the currency effect.
+- Add the subitem's own lags to the pass-through regression (an ARDL specification), so it controls for price inertia the way the Granger test does.
+- Replace the converted CBOT price with a domestic Brazilian soybean price series.
